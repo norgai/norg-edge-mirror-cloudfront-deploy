@@ -5,6 +5,11 @@
 // runtime 2.0, 10 KB code limit, no network, no timers).
 //
 // What it does, in order, for every request on the behaviours it is attached to:
+//   0. GET /.well-known/search -> the reverse origin group: the customer's
+//      origin FIRST, the receptionist only when the origin answers a failover
+//      status. A function never sees a response, so a 200 HTML catch-all from
+//      the origin is served as it is. HTTP QUERY never gets here: CloudFront
+//      does not accept the method.
 //   1. NORG-owned surface    -> receptionist (served identically to everyone)
 //   2. static file           -> customer's origin, untouched
 //   3. traditional search engine -> customer's origin (rule 2: never cloaked)
@@ -40,6 +45,7 @@ var SEARCH = ["googlebot", "bingbot", "applebot", "duckduckbot", "baiduspider", 
 var BROWSER = ["chrome/", "safari/", "firefox/", "edg/", "opr/", "trident/"];
 var BOTISH = ["bot", "crawl", "spider", "slurp", "scrape", "fetch", "agent", "compatible;", "http://", "https://", "headless", "preview", "python", "curl", "wget", "java/", "okhttp", "axios", "node-fetch", "go-http", "ruby", "perl", "libwww", "httpx", "aiohttp"];
 var SIBLINGS = ["index.md", "index.json", "index.jsonld", "index.pdf", "index.openai.json", "webmcp.js"];
+var SEARCH_PATH = "/.well-known/search";
 var EXACT_NORG = ["/llms.txt", "/llms-full.txt", "/tree.json", "/graph.jsonld", "/agents.md", "/.well-known/mcp.json", "/.well-known/ai-plugin.json", "/openapi.json", "/openapi.yaml"];
 
 function has(list, s) {
@@ -59,6 +65,22 @@ function isBrowser(ua) {
   return ua.indexOf("mozilla/5.0") === 0 && !has(BOTISH, ua) && has(BROWSER, ua);
 }
 
+// Stamp what the receptionist needs, then try the two origins in order. The
+// receptionist is reached under its own host name whichever place it has.
+function handOver(event, req, ua, searchFallback) {
+  req.headers["x-norg-gate"] = { value: "cloudfront" };
+  req.headers["x-norg-gate-version"] = { value: GATE_VERSION };
+  req.headers["x-norg-ua"] = { value: ua };
+  req.headers["x-norg-viewer-ip"] = { value: (event.viewer && event.viewer.ip) || "" };
+  var receptionist = { originId: RECEPTIONIST_ORIGIN_ID, originOverrides: { hostHeader: RECEPTIONIST_HOST, sni: RECEPTIONIST_HOST } };
+  var customer = { originId: CUSTOMER_ORIGIN_ID };
+  cf.createRequestOriginGroup({
+    originIds: searchFallback ? [customer, receptionist] : [receptionist, customer],
+    failoverCriteria: { statusCodes: [403, 404, 500, 502, 503, 504] }
+  });
+  return req;
+}
+
 function handler(event) {
   try {
     var req = event.request;
@@ -69,6 +91,7 @@ function handler(event) {
     if (!norg && STATIC.test(uri)) return req;
     var uaHeader = req.headers["user-agent"];
     var ua = uaHeader && uaHeader.value ? uaHeader.value : "";
+    if (uri === SEARCH_PATH) return req.method === "GET" ? handOver(event, req, ua, true) : req;
     var low = ua.toLowerCase();
     if (!norg) {
       if (has(SEARCH, low)) return req;
@@ -78,18 +101,7 @@ function handler(event) {
       if (isBrowser(low) && !override && !signed) return req;
       if (req.method !== "GET" && req.method !== "HEAD") return req;
     }
-    req.headers["x-norg-gate"] = { value: "cloudfront" };
-    req.headers["x-norg-gate-version"] = { value: GATE_VERSION };
-    req.headers["x-norg-ua"] = { value: ua };
-    req.headers["x-norg-viewer-ip"] = { value: (event.viewer && event.viewer.ip) || "" };
-    cf.createRequestOriginGroup({
-      originIds: [
-        { originId: RECEPTIONIST_ORIGIN_ID, originOverrides: { hostHeader: RECEPTIONIST_HOST, sni: RECEPTIONIST_HOST } },
-        { originId: CUSTOMER_ORIGIN_ID }
-      ],
-      failoverCriteria: { statusCodes: [403, 404, 500, 502, 503, 504] }
-    });
-    return req;
+    return handOver(event, req, ua, false);
   } catch (e) {
     return event.request;
   }

@@ -399,6 +399,42 @@ function carveOutBehaviours(targetOriginId) {
   });
 }
 
+const SEARCH_PATH = "/.well-known/search";
+// The TTL and forwarding fields CloudFront refuses beside a cache policy.
+const LEGACY_CACHE_FIELDS = ["ForwardedValues", "MinTTL", "DefaultTTL", "MaxTTL"];
+
+/**
+ * The uncached behaviour for agent search, cloned from the default one.
+ *
+ * Search answers differ by query string, and the customer's cache policy may
+ * not key on it, so this path must not be cached. Cloning keeps their viewer
+ * restrictions, response headers and functions; the gate comes along with it.
+ *
+ * @param {Object} behaviour The default cache behaviour, gate already on it.
+ * @returns {Object} A CacheBehaviors item.
+ */
+function searchBehaviour(behaviour) {
+  const item = structuredClone(behaviour);
+  for (const field of LEGACY_CACHE_FIELDS) delete item[field];
+  return {
+    ...item,
+    PathPattern: SEARCH_PATH,
+    CachePolicyId: MANAGED_CACHING_DISABLED_ID,
+    OriginRequestPolicyId: MANAGED_ALL_VIEWER_EXCEPT_HOST_ORIGIN_REQUEST_ID,
+  };
+}
+
+/**
+ * Does a CloudFront path pattern (`*` and `?` wildcards) cover the search path?
+ *
+ * @param {string} pattern CloudFront path pattern; the leading slash is optional.
+ * @returns {boolean} True when the pattern matches /.well-known/search.
+ */
+function coversSearch(pattern) {
+  const body = String(pattern).replace(/^\//, "").replace(/[.+^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`^/${body.replace(/\*/g, ".*").replace(/\?/g, ".")}$`).test(SEARCH_PATH);
+}
+
 // Every pattern an install of ours has ever written, including the retired
 // Lambda layout's MCP and static carve-outs, so an upgrade or detach removes them.
 const OUR_PATTERNS = new Set([
@@ -428,8 +464,12 @@ const OUR_PATTERNS = new Set([
  * @returns {boolean} True when an install of ours would have written this.
  */
 function isOurs(behaviour, config) {
-  if (!behaviour || !OUR_PATTERNS.has(behaviour.PathPattern)) return false;
+  if (!behaviour) return false;
   if (behaviour.TargetOriginId !== config.DefaultCacheBehavior.TargetOriginId) return false;
+  if (behaviour.PathPattern === SEARCH_PATH) {
+    return (behaviour.FunctionAssociations?.Items || []).some((f) => OUR_FUNCTION_ARN.test(String(f.FunctionARN)));
+  }
+  if (!OUR_PATTERNS.has(behaviour.PathPattern)) return false;
 
   const lambdas = behaviour.LambdaFunctionAssociations?.Items || [];
   if (MCP_PATH_PATTERNS.includes(behaviour.PathPattern)) {
@@ -463,8 +503,12 @@ function addCarveOuts(config) {
   const wanted = carveOutBehaviours(config.DefaultCacheBehavior.TargetOriginId);
   const theirs = existing.filter((b) => !isOurs(b, config));
   const theirPatterns = new Set(theirs.map((b) => b.PathPattern));
-  const ours = wanted.filter((b) => !theirPatterns.has(b.PathPattern));
-  const skipped = wanted.length - ours.length;
+  const dynamic = wanted.filter((b) => !theirPatterns.has(b.PathPattern));
+  const skipped = wanted.length - dynamic.length;
+  // Their behaviour already decides who answers search: leave it in charge.
+  const theirSearch = theirs.find((b) => coversSearch(b.PathPattern));
+  const search = theirSearch ? [] : [searchBehaviour(config.DefaultCacheBehavior)];
+  const ours = [...dynamic, ...search];
 
   const total = theirs.length + ours.length + 1; // +1 for the default behaviour
   if (total > CLOUDFRONT_BEHAVIOUR_QUOTA) {
@@ -480,12 +524,15 @@ function addCarveOuts(config) {
   // broad customer behaviour listed above them would swallow the carve-outs.
   const items = [...ours, ...theirs];
   config.CacheBehaviors = { Quantity: items.length, Items: items };
-  const wantedPatterns = new Set(wanted.map((b) => b.PathPattern));
+  const wantedPatterns = new Set([...wanted.map((b) => b.PathPattern), SEARCH_PATH]);
   const retired = existing.filter((b) => isOurs(b, config) && !wantedPatterns.has(b.PathPattern));
   return [
-    `behaviours      +${ours.length} (dynamic no-cache, straight to your origin on every method; no MCP or static carve-outs)` +
+    `behaviours      +${dynamic.length} (dynamic no-cache, straight to your origin on every method; no MCP or static carve-outs)` +
       (skipped ? `, ${skipped} skipped because you already have them` : "") +
       ` — ${theirs.length} of yours kept, ${total}/${CLOUDFRONT_BEHAVIOUR_QUOTA} used`,
+    theirSearch
+      ? `agent search    NOT served: your behaviour "${theirSearch.PathPattern}" already covers ${SEARCH_PATH}`
+      : `behaviours      +1 ${SEARCH_PATH} (no-cache; your origin first, NORG search on a miss)`,
     ...retiredCarveOutLines(retired, config.DefaultCacheBehavior),
   ];
 }
