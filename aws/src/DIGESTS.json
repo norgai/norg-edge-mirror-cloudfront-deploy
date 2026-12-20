@@ -1,7 +1,7 @@
 {
-  "gate_version": "0.1.1",
+  "gate_version": "0.2.0",
   "algorithm": "sha256",
   "files": {
-    "edge-gate.js": "fdc9928d52de0ea5a212965b0fc22ad87ea4ab48df62c0a48f10f9f5774dde7a"
+    "edge-gate.js": "798a791a6411768d7fe2ba2e14e7c3623ed4bcb741451cbd1ac2d6e0044b6bf1"
   }
 }

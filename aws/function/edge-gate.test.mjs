@@ -107,6 +107,29 @@ test("the URI, query string and host header are untouched on a hand-off: the sit
   assert.equal(res.headers.host.value, "www.customer.test");
 });
 
+const SEARCH_URI = "/.well-known/search";
+
+test("GET /.well-known/search tries the customer's origin first and NORG only on a miss, for everyone", () => {
+  for (const ua of [CHROME, GOOGLE, GPTBOT, "curl/8.4.0", null]) {
+    const { handler, calls } = load();
+    const res = handler(event(SEARCH_URI, ua, { querystring: { q: { value: "x" } } }));
+    assert.deepEqual(calls[0].originIds.map((o) => o.originId), ["customer", "norg-receptionist"]);
+    assert.equal(calls[0].originIds[1].originOverrides.hostHeader, "edge-content.test");
+    assert.ok(calls[0].failoverCriteria.statusCodes.includes(404));
+    assert.equal(res.uri, SEARCH_URI);
+    assert.deepEqual(res.querystring, { q: { value: "x" } });
+    assert.equal(res.headers["x-norg-gate"].value, "cloudfront");
+    assert.equal(res.headers["x-norg-ua"].value, ua || "");
+    assert.equal(res.headers["x-norg-viewer-ip"].value, "203.0.113.9");
+  }
+});
+
+test("only GET of exactly that path: other methods and other paths are not switched", () => {
+  const { handler, calls } = load();
+  for (const method of ["HEAD", "POST", "OPTIONS", "QUERY"]) untouched(handler(event(SEARCH_URI, GPTBOT, { method })), calls, SEARCH_URI);
+  untouched(handler(event("/.well-known/searching", CHROME)), calls, "/.well-known/searching");
+});
+
 test("an internal error returns the original request rather than failing the visitor", () => {
   const { handler } = load();
   const broken = { viewer: null, request: { uri: null, headers: null } };

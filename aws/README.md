@@ -111,6 +111,9 @@ stack with the command it prints.
   and the full query string reach the receptionist.
 - **A new origin:** the receptionist, https-only, carrying `X-Norg-Site-Id` and
   `X-Norg-Mirror-Token`.
+- **Agent search:** an uncached `/.well-known/search` behaviour, cloned from
+  your default one, with the gate on it. Not added if a behaviour of yours
+  already covers that path.
 - **Dynamic carve-outs:** `/api/*`, `/wp-json/*`, `/wp-admin/*`, `/wp-login.php`,
   `/cart*` and `/checkout*` go straight to your origin on every method, because
   an origin group never fails a POST over and those are the paths that take
@@ -153,6 +156,19 @@ default behaviour. For every request it makes one decision:
    your origin. The path is never rewritten — the failover delivers exactly
    the URL the visitor asked for — and the receptionist knows which site it is
    from the `X-Norg-Site-Id` header on its origin, not from the path.
+
+**`GET /.well-known/search`** is the one reverse case, for every visitor: your
+origin first, and NORG's receptionist only if your origin answers 403, 404 or a
+5xx. Two limits come from CloudFront itself:
+
+- A `200` HTML catch-all page from your origin is served as it is, because a
+  CloudFront Function never sees the response. Return 404 for unknown paths to
+  get NORG search.
+- The HTTP `QUERY` method is not supported: CloudFront does not accept it.
+
+When NORG does not answer (search turned off for the site, or a receptionist
+refusal), the visitor gets the receptionist's 404 in place of your origin's
+error page.
 
 Every branch returns the request. The whole body is guarded: a bug in the
 function can only let a request through to your origin, never break the site.

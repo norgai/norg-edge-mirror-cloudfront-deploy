@@ -63,6 +63,7 @@ function distributionConfig(overrides = {}) {
   };
 }
 
+const SEARCH = "/.well-known/search";
 const ROUTER_ARN = "arn:aws:lambda:us-east-1:111:function:norg-router:7";
 
 /**
@@ -203,8 +204,8 @@ test("gate: the carve-outs are the dynamic group only, listed ahead of the custo
   config.CacheBehaviors = { Quantity: 1, Items: [{ PathPattern: "/their-thing/*", TargetOriginId: "customer-origin" }] };
   const changes = attachGate(config, GATE_OUTPUTS, GATE_OPTIONS);
   const patterns = config.CacheBehaviors.Items.map((b) => b.PathPattern);
-  assert.deepEqual(patterns, [...DYNAMIC_ROUTE_EXCLUSIONS, "/their-thing/*"]);
-  for (const b of config.CacheBehaviors.Items.slice(0, -1)) {
+  assert.deepEqual(patterns, [...DYNAMIC_ROUTE_EXCLUSIONS, SEARCH, "/their-thing/*"]);
+  for (const b of config.CacheBehaviors.Items.slice(0, -2)) {
     assert.equal(b.CachePolicyId, MANAGED_CACHING_DISABLED_ID, b.PathPattern);
     assert.equal(b.OriginRequestPolicyId, MANAGED_ALL_VIEWER_EXCEPT_HOST_ORIGIN_REQUEST_ID, b.PathPattern);
     assert.ok(b.AllowedMethods.Items.includes("POST"), `${b.PathPattern} must accept POST`);
@@ -271,8 +272,9 @@ test("upgrade: our router and its MCP and static carve-outs go; only the dynamic
   const changes = attachGate(config, GATE_OUTPUTS, GATE_OPTIONS);
   assert.deepEqual(config.DefaultCacheBehavior.LambdaFunctionAssociations, { Quantity: 0, Items: [] });
   assert.ok(changes.some((c) => /removed 1 NORG Lambda@Edge association/.test(c)));
-  assert.deepEqual(config.CacheBehaviors.Items.map((b) => b.PathPattern), DYNAMIC_ROUTE_EXCLUSIONS);
-  assert.ok(config.CacheBehaviors.Items.every((b) => !b.LambdaFunctionAssociations?.Quantity && !b.FunctionAssociations?.Quantity));
+  assert.deepEqual(config.CacheBehaviors.Items.map((b) => b.PathPattern), [...DYNAMIC_ROUTE_EXCLUSIONS, SEARCH]);
+  const carveOuts = config.CacheBehaviors.Items.slice(0, -1);
+  assert.ok(carveOuts.every((b) => !b.LambdaFunctionAssociations?.Quantity && !b.FunctionAssociations?.Quantity));
 });
 
 test("upgrade: the old install's x-norg headers leave the customer's origin, because nothing strips them now", () => {
@@ -491,7 +493,7 @@ test("every asset carve-out an old install wrote is recognised, not just some of
   config.CacheBehaviors = { Quantity: items.length, Items: items };
   for (const b of items) assert.ok(isOurs(b, config), b.PathPattern);
   const changes = attachGate(config, GATE_OUTPUTS, GATE_OPTIONS);
-  assert.deepEqual(config.CacheBehaviors.Items.map((b) => b.PathPattern), DYNAMIC_ROUTE_EXCLUSIONS);
+  assert.deepEqual(config.CacheBehaviors.Items.map((b) => b.PathPattern), [...DYNAMIC_ROUTE_EXCLUSIONS, SEARCH]);
   assert.ok(changes.some((c) => /-4 old MCP and static carve-outs/.test(c)), "the dry run must say what it removes");
 });
 
@@ -512,5 +514,37 @@ test("a carve-out carries the fields UpdateDistribution requires", () => {
     assert.equal(b.FieldLevelEncryptionId, "", b.PathPattern);
     assert.deepEqual(b.TrustedSigners, { Enabled: false, Quantity: 0 }, b.PathPattern);
     assert.deepEqual(b.TrustedKeyGroups, { Enabled: false, Quantity: 0 }, b.PathPattern);
+  }
+});
+
+const searchItem = (config) => config.CacheBehaviors.Items.find((b) => b.PathPattern === SEARCH);
+
+test("search: an uncached behaviour cloned from the default carries the gate and the customer's restrictions", () => {
+  const theirs = { EventType: "viewer-response", FunctionARN: "arn:aws:cloudfront::222:function/theirs" };
+  const config = distributionConfig({
+    FunctionAssociations: { Quantity: 1, Items: [theirs] },
+    ForwardedValues: {}, DefaultTTL: 60, ResponseHeadersPolicyId: "their-headers",
+  });
+  attachGate(config, GATE_OUTPUTS, GATE_OPTIONS);
+  const item = searchItem(config);
+  assert.equal(item.TargetOriginId, "customer-origin");
+  assert.equal(item.CachePolicyId, MANAGED_CACHING_DISABLED_ID);
+  assert.equal(item.OriginRequestPolicyId, MANAGED_ALL_VIEWER_EXCEPT_HOST_ORIGIN_REQUEST_ID);
+  assert.equal(item.ResponseHeadersPolicyId, "their-headers");
+  assert.equal("ForwardedValues" in item || "DefaultTTL" in item, false);
+  assert.deepEqual(item.FunctionAssociations.Items.map((f) => f.FunctionARN), [theirs.FunctionARN, GATE_OUTPUTS.FunctionArn]);
+  assert.ok(isOurs(item, config));
+  detachGate(config, {});
+  assert.equal(searchItem(config), undefined);
+});
+
+test("search: a customer behaviour that already covers the path is left in charge", () => {
+  for (const PathPattern of [SEARCH, "/.well-known/*", ".well-known/sear?h"]) {
+    const config = distributionConfig();
+    const theirs = { PathPattern, TargetOriginId: "their-origin" };
+    config.CacheBehaviors = { Quantity: 1, Items: [theirs] };
+    const changes = attachGate(config, GATE_OUTPUTS, GATE_OPTIONS);
+    assert.deepEqual(config.CacheBehaviors.Items.filter((b) => !DYNAMIC_ROUTE_EXCLUSIONS.includes(b.PathPattern)), [theirs]);
+    assert.ok(changes.some((c) => c.startsWith("agent search    NOT served")), PathPattern);
   }
 });
